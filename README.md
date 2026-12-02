@@ -81,6 +81,15 @@ This package provides utilities that estimate bounds on the agreement between su
 	- **`MinVariancePDF`**: Minimum variance discrete distribution (Adjacent Two-Choice model).
 	- **`BinoVotes`**: BinoVotes distribution class for theoretical analysis.
 
+For the MVU distribution, the endpoint nearest the requested mean has one
+probability, and every other rating has the same probability. At the midpoint
+the distribution is uniform. `MaxUnimodalPDF` supports evenly spaced scales
+specified by its endpoints and number of ratings. The MVU and mixed-behavior
+vote generators and the MVU variance function accept `s_L`, `s_H`, and
+`step`; the endpoints must be a whole number of positive steps apart, with at
+least two ratings. Invalid scales raise `ValueError`. This corrected MVU
+distribution changes previously reported MVU variances and seeded samples.
+
 **Fitting** (`fit_data.py`)
 - **Purpose**: Fit observed vote variance data to parametric variance models with constraints.
 - **Main functions**:

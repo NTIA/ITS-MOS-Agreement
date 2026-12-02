@@ -140,8 +140,7 @@ class MaxUnimodalPDF:
         """
         MaxUnimodalPDF
 
-        Wrapper class for a maximum variance unimodal (MVU) discrete random
-        distribution. Used only to generate plots in corresponding paper.
+        Maximum variance unimodal (MVU) distribution on an evenly spaced scale.
         """
         self.v_L = v_L
         self.v_H = v_H
@@ -157,17 +156,11 @@ class MaxUnimodalPDF:
 
     def pdf(self, x):
         """
-        pmf
+        Return the MVU probability mass function for the requested mean.
 
-        Generate the probability density function for the MVU.
-
-        Only operates on the scale [1, 2, 3, 4, 5].
-        For a value x s.t. 1 <= x <=5 the pdf is computed using a linear system to
-        satisfy the mean constraint.
-
-        For example if x=2.2 then the pdf has the form P=[a, a, b, b, b] such that
-        * sum(P) == 1 (valid probability distribution)
-        * sum(P * [1, 2, 3, 4, 5]) == x (correct mean)
+        For means at or below the scale midpoint, the lower endpoint has one
+        probability and all other ratings share another. Above the midpoint,
+        the upper endpoint has one probability and all others share another.
 
         Parameters
         ----------
@@ -179,85 +172,31 @@ class MaxUnimodalPDF:
         list of float
             Probability density function evaluated at x.
         """
-        if np.isnan(x):
-            return [np.nan] * self.n_s
-
-        if x < self.v_L or x > self.v_H:
-            # If x outside of range pmf is all 0
-            return [0] * self.n_s
-        if x == self.v_L:
-            # If x is at the lower bound, pmf is all 0 except for the first value
-            pmf = [1] + [0] * (self.n_s - 1)
-            return pmf
-        if x == self.v_H:
-            # If x is at the upper bound, pmf is all 0 except for the last value
-            pmf = [0] * (self.n_s - 1) + [1]
-            return pmf
-        # Which values have probability a
-        a_vals = self.ratings[self.ratings <= x]
-        # Which values have probability b
-        b_vals = self.ratings[self.ratings > x]
-        # Set up for the expected value (sum of a values, sum of b values)
-        exp_val = [np.sum(a_vals), np.sum(b_vals)]
-        # Set up for the probability sum (number of a values, number of b values)
-        prob_sum = [len(a_vals), len(b_vals)]
-        # Set up the least squares matrix
-        A = np.array([exp_val, prob_sum])
-        b = [x, 1]
-        # Get the probabilities a and b
-        probs = np.linalg.lstsq(
-            A,
-            b,
-        )[0]
-        a = probs[0]
-        b = probs[1]
-        pmf = [a for _ in a_vals] + [b for _ in b_vals]
-        return pmf
+        return self.pdf_many(x).tolist()
 
     def pdf_many(self, x):
         """Return one MVU PMF per quality, with shape ``x.shape + (n_s,)``.
 
-        For each interior quality, ratings at or below it share one probability,
-        and ratings above it share another. The two probabilities satisfy the
-        normalization and expected-quality constraints.
+        The endpoint nearest the mean has one probability, while all other
+        ratings share a probability chosen to preserve the requested mean.
         """
         quality = np.asarray(x, dtype=float)
         flat_quality = quality.ravel()
         pmfs = np.zeros((flat_quality.size, self.n_s), dtype=float)
 
-        # Match the scalar PMF's handling of NaNs, endpoints, and out-of-range values.
         nan_mask = np.isnan(flat_quality)
         pmfs[nan_mask] = np.nan
 
-        low_mask = flat_quality == self.v_L
-        high_mask = flat_quality == self.v_H
-        pmfs[low_mask, 0] = 1
-        pmfs[high_mask, -1] = 1
-
-        interior_mask = (flat_quality > self.v_L) & (flat_quality < self.v_H)
-        if np.any(interior_mask):
-            interior_quality = flat_quality[interior_mask]
-            # Prefix sums give each quality's lower- and upper-rating groups.
-            lower_count = np.searchsorted(
-                self.ratings, interior_quality, side="right"
-            )
-            ratings_cumsum = np.concatenate(([0], np.cumsum(self.ratings)))
-            lower_sum = ratings_cumsum[lower_count]
-            upper_sum = np.sum(self.ratings) - lower_sum
-            upper_count = self.n_s - lower_count
-            # Solve normalization and mean constraints for both group probabilities.
-            determinant = lower_sum * upper_count - upper_sum * lower_count
-            lower_probability = (
-                interior_quality * upper_count - upper_sum
-            ) / determinant
-            upper_probability = (
-                lower_sum - lower_count * interior_quality
-            ) / determinant
-            pmfs[interior_mask] = np.where(
-                self.ratings[None, :] <= interior_quality[:, None],
-                lower_probability[:, None],
-                upper_probability[:, None],
-            )
+        midpoint = self.v_L + (self.v_H - self.v_L) / 2
+        low_mask = (flat_quality >= self.v_L) & (flat_quality <= midpoint)
+        high_mask = (flat_quality > midpoint) & (flat_quality <= self.v_H)
+        for mask, distance, endpoint in (
+            (low_mask, flat_quality[low_mask] - self.v_L, 0),
+            (high_mask, self.v_H - flat_quality[high_mask], -1),
+        ):
+            other_probability = 2 * (distance / (self.v_H - self.v_L)) / self.n_s
+            pmfs[mask] = other_probability[:, None]
+            pmfs[mask, endpoint] = 1 - (self.n_s - 1) * other_probability
 
         return pmfs.reshape(quality.shape + (self.n_s,))
 
@@ -265,18 +204,15 @@ class MaxUnimodalPDF:
         return np.sum(self.ratings * self.pmf(x))
 
     def var(self, x):
-        mean = self.mean(x)
-        pmf = self.pmf(x)
-        xx_val = np.sum(self.ratings**2 * pmf)
-        var = xx_val - mean**2
-        return var
+        pmf = np.asarray(self.pmf(x))
+        mean = np.sum(self.ratings * pmf)
+        return np.sum(pmf * (self.ratings - mean) ** 2)
 
     def var_many(self, x):
         """Return MVU variances with the same shape as the quality input ``x``."""
         pmfs = self.pdf_many(x)
         mean = np.sum(pmfs * self.ratings, axis=-1)
-        second_moment = np.sum(pmfs * self.ratings**2, axis=-1)
-        return second_moment - mean**2
+        return np.sum(pmfs * (self.ratings - mean[..., None]) ** 2, axis=-1)
 
 
 class MinVariancePDF:

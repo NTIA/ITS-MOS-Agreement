@@ -128,11 +128,30 @@ def _sample_adjacent_two_choice(rng, quality, step=1, s_L=1):
     return s_L + step * (lower + is_upper)
 
 
-def _sample_maximum_variance_unimodal(rng, quality, n_v):
+def _rating_scale(s_L, s_H, step):
+    """Return an evenly spaced scale, rejecting inconsistent endpoints."""
+    if not all(np.isfinite(value) for value in (s_L, s_H, step)):
+        raise ValueError("rating scale endpoints and step must be finite")
+    if step <= 0 or s_H <= s_L:
+        raise ValueError("rating scale requires s_H > s_L and step > 0")
+    intervals = (s_H - s_L) / step
+    if not np.isfinite(intervals) or not np.isclose(
+        intervals, round(intervals), rtol=1e-10, atol=1e-10
+    ):
+        raise ValueError("rating scale endpoints must be a whole number of steps apart")
+    count = round(intervals) + 1
+    if count < 2:
+        raise ValueError("rating scale must contain at least two ratings")
+    if all(float(value).is_integer() for value in (s_L, s_H, step)):
+        return int(s_L) + int(step) * np.arange(count)
+    return np.linspace(s_L, s_H, count)
+
+
+def _sample_maximum_variance_unimodal(rng, quality, n_v, scale):
     """Return batched MVU ratings for each quality using the shared PMF sampler."""
-    pdf_gen = MaxUnimodalPDF()
+    pdf_gen = MaxUnimodalPDF(v_L=scale[0], v_H=scale[-1], n_s=len(scale))
     indices = _sample_discrete_votes(rng, pdf_gen.pdf_many(quality), n_v)
-    return np.arange(1, 6)[indices]
+    return scale[indices]
 
 
 def mixed_behavior_votes(quality, vars, n_v, step=1, s_L=1, s_H=5, seed=None):
@@ -149,11 +168,11 @@ def mixed_behavior_votes(quality, vars, n_v, step=1, s_L=1, s_H=5, seed=None):
         Target vote variance for each item.
     n_v : int
         Number of votes per file.
-    step : int, optional
+    step : float, optional
         Step size of rating scale, by default 1.
-    s_L : int, optional
+    s_L : float, optional
         Lower value of rating scale, by default 1.
-    s_H : int, optional
+    s_H : float, optional
         Highest value of the rating scale, by default 5.
     seed : _type_, optional
         Seed for random number generation, by default None.
@@ -169,14 +188,15 @@ def mixed_behavior_votes(quality, vars, n_v, step=1, s_L=1, s_H=5, seed=None):
     Each vote uses BinoVotes with a quality- and target-variance-dependent
     probability. Remaining votes use ATC when the target variance is below the
     BinoVotes variance and MVU when it is above. Samples are batched by model.
+    The scale must contain at least two evenly spaced ratings, with endpoints
+    separated by a whole number of steps.
     """
-    if not (s_L == 1 and s_H == 5 and step == 1):
-        raise ValueError(
-            "Mixed behavior model currently only supports standard 1-5 rating scale."
-        )
+    scale = _rating_scale(s_L, s_H, step)
     rng, quality = sim_setup(quality, seed)
     # Get alpha values for the given quality and variance
-    alpha_min, alpha_max, use_max = get_alpha(quality, vars)
+    alpha_min, alpha_max, use_max = get_alpha(
+        quality, vars, s_L=s_L, s_H=s_H, step=step
+    )
 
     # Keep fractional mixture probabilities when quality inputs are integers.
     alpha = np.zeros_like(quality, dtype=float)
@@ -190,25 +210,27 @@ def mixed_behavior_votes(quality, vars, n_v, step=1, s_L=1, s_H=5, seed=None):
     use_alternate = ~use_bino
     use_atc = use_alternate & ~use_max[None, :]
     use_mvu = use_alternate & use_max[None, :]
-    votes = np.zeros((n_v, len(quality)), dtype=int)
+    votes = np.zeros((n_v, len(quality)), dtype=scale.dtype)
 
     rows, columns = np.nonzero(use_bino)
     if rows.size:
-        n_bino = len(np.arange(s_L, s_H + step, step)) - 1
+        n_bino = len(scale) - 1
         p_bino = (quality[columns] - s_L) / (s_H - s_L)
-        votes[rows, columns] = s_L + step * rng.binomial(n_bino, p_bino)
+        votes[rows, columns] = scale[rng.binomial(n_bino, p_bino)]
 
     rows, columns = np.nonzero(use_atc)
     if rows.size:
-        votes[rows, columns] = _sample_adjacent_two_choice(
+        atc_samples = _sample_adjacent_two_choice(
             rng, quality[columns], step=step, s_L=s_L
         )
+        indices = np.rint((atc_samples - s_L) / step).astype(int)
+        votes[rows, columns] = scale[indices]
 
     mvu_columns = np.flatnonzero(np.any(use_mvu, axis=0))
     if mvu_columns.size:
         # Generate one batched MVU matrix, then keep only its selected vote cells.
         samples = _sample_maximum_variance_unimodal(
-            rng, quality[mvu_columns], n_v
+            rng, quality[mvu_columns], n_v, scale
         )
         rows, local_columns = np.nonzero(use_mvu[:, mvu_columns])
         votes[rows, mvu_columns[local_columns]] = samples[rows, local_columns]
@@ -268,14 +290,14 @@ def adjacent_two_choice(quality, n_v, step=1, s_L=1, s_H=5, seed=None):
     return _sample_adjacent_two_choice(rng, vote_quality, step=step, s_L=s_L)
 
 
-def maximum_variance_unimodal(quality, n_v, seed=None):
+def maximum_variance_unimodal(quality, n_v, seed=None, s_L=1, s_H=5, step=1):
     """
     maximum_variance_unimodal
 
     Generate votes according to Maximum Variance Unimodal (MVU) voting model.
 
-    Currently does not support ratings scales outside of the standard, integer 1-5
-    scale.
+    The scale must contain at least two evenly spaced ratings, with endpoints
+    separated by a whole number of steps.
 
     Parameters
     ----------
@@ -285,21 +307,24 @@ def maximum_variance_unimodal(quality, n_v, seed=None):
         Number of votes per file.
     seed : _type_, optional
         Seed for random number generation, by default None.
+    s_L, s_H : float, optional
+        Lower and upper rating endpoints, by default 1 and 5.
+    step : float, optional
+        Rating spacing, by default 1.
 
     Returns
     -------
     np.array
         A ``(n_v, len(quality))`` array of MVU ratings.
     """
+    scale = _rating_scale(s_L, s_H, step)
     rng, quality = sim_setup(quality, seed)
-    return _sample_maximum_variance_unimodal(rng, quality, n_v)
+    return _sample_maximum_variance_unimodal(rng, quality, n_v, scale)
 
 
-def binovotes_variance(quality, s_L=1, s_H=5):
+def binovotes_variance(quality, s_L=1, s_H=5, step=1):
     """
     binovotes_variance
-
-    Assumes only integer values in rating scale, e.g., an individual cannot vote 1.5.
 
     Parameters
     ----------
@@ -309,36 +334,41 @@ def binovotes_variance(quality, s_L=1, s_H=5):
         Lower limit of rating scale, by default 1
     s_H : int, optional
         Upper limit of rating scale, by default 5
+    step : float, optional
+        Rating spacing, by default 1.
 
     Returns
     -------
     float
         Variance of BinoVotes distribution for given quality value.
     """
-    c = 1 / (s_H - s_L)
+    c = step / (s_H - s_L)
     return c * (quality - s_L) * (s_H - quality)
 
 
-def minimum_vote_variance(quality):
+def minimum_vote_variance(quality, step=1, s_L=1):
     """
     minimum_vote_variance
-
-    Assumes only integer values in rating scale, e.g., an individual cannot vote 1.5.
 
     Parameters
     ----------
     quality : float
         quality value.
+    step : float, optional
+        Rating spacing, by default 1.
+    s_L : float, optional
+        Lower limit of the rating scale, by default 1.
 
     Returns
     -------
     float
         Variance from adjacent two choice voting model for given quality value.
     """
-    return (quality - np.floor(quality)) * (np.ceil(quality) - quality)
+    position = (np.asarray(quality) - s_L) / step
+    return step**2 * (position - np.floor(position)) * (np.ceil(position) - position)
 
 
-def maximum_unimodal_vote_variance(quality, s_L=1, s_H=5):
+def maximum_unimodal_vote_variance(quality, s_L=1, s_H=5, step=1):
     """
     maximum_unimodal_vote_variance
 
@@ -350,6 +380,8 @@ def maximum_unimodal_vote_variance(quality, s_L=1, s_H=5):
         Lower limit of rating scale, by default 1
     s_H : int, optional
         Upper limit of rating scale, by default 5
+    step : float, optional
+        Rating spacing, by default 1.
 
     Returns
     -------
@@ -357,7 +389,8 @@ def maximum_unimodal_vote_variance(quality, s_L=1, s_H=5):
         Variance from the maximum variance unimodal voting model, matching the
         scalar or array form of ``quality``.
     """
-    pdf = MaxUnimodalPDF()
+    scale = _rating_scale(s_L, s_H, step)
+    pdf = MaxUnimodalPDF(v_L=scale[0], v_H=scale[-1], n_s=len(scale))
     if isinstance(quality, (float, int, np.number)):
         var = pdf.var(quality)
     else:
@@ -365,24 +398,38 @@ def maximum_unimodal_vote_variance(quality, s_L=1, s_H=5):
     return var
 
 
-def get_alpha(quality, var_target):
-    var_bv = binovotes_variance(quality=quality)
-    var_min = minimum_vote_variance(quality=quality)
-    var_max = maximum_unimodal_vote_variance(quality=quality)
+def get_alpha(quality, var_target, s_L=1, s_H=5, step=1):
+    scale = _rating_scale(s_L, s_H, step)
+    quality = np.asarray(quality)
+    var_bv = binovotes_variance(quality=quality, s_L=s_L, s_H=s_H, step=step)
+    var_min = minimum_vote_variance(quality=quality, step=step, s_L=s_L)
+    var_max = maximum_unimodal_vote_variance(
+        quality=quality, s_L=s_L, s_H=s_H, step=step
+    )
 
-    alpha_min = (var_target - var_min) / (var_bv - var_min)
-    alpha_max = (var_target - var_max) / (var_bv - var_max)
+    if len(scale) == 2:
+        alpha_min = np.ones_like(quality, dtype=float)
+        alpha_max = np.ones_like(quality, dtype=float)
+    else:
+        alpha_min = np.divide(
+            var_target - var_min, var_bv - var_min,
+            out=np.ones_like(var_bv, dtype=float), where=(var_bv != var_min),
+        )
+        alpha_max = np.divide(
+            var_target - var_max, var_bv - var_max,
+            out=np.ones_like(var_bv, dtype=float), where=(var_bv != var_max),
+        )
 
     # This can happen on the extreme edges of scale. Technically could be fixed by
     # making `step` in `check_minimum_variance_violations` really small, but the
     # differences are negligible. The violations limited to extreme edges of the scale
     # (1, 1.001) and (4.999, 5) and violations are extremely small.
-    alpha_min[alpha_min < 0] = 0
+    alpha_min = np.maximum(alpha_min, 0)
     # alpha_max[alpha_max < 0] = 0
 
     # At edges of the scale variance is 0 so the alphas can become nan
-    alpha_min[np.isnan(alpha_min)] = 1
-    alpha_max[np.isnan(alpha_max)] = 1
+    alpha_min = np.where(np.isnan(alpha_min), 1, alpha_min)
+    alpha_max = np.where(np.isnan(alpha_max), 1, alpha_max)
 
     use_max = var_target > var_bv
 

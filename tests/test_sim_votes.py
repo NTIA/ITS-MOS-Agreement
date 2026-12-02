@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 import mos_agreement as ma
 
@@ -99,3 +100,72 @@ def test_maximum_variance_unimodal_sampling_preserves_moments():
 
     np.testing.assert_allclose(votes.mean(axis=0), quality, atol=0.03)
     np.testing.assert_allclose(votes.var(axis=0), expected_variance, atol=0.04)
+
+
+def test_custom_scale_mvu_pmf_and_variance():
+    votes = ma.maximum_variance_unimodal(
+        quality=[0.75, 1.25], n_v=60_000, seed=7, s_L=0, s_H=2, step=0.5
+    )
+    expected = np.array([0.4, 0.15, 0.15, 0.15, 0.15])
+    scale = np.linspace(0, 2, 5)
+    for column, probabilities in enumerate((expected, expected[::-1])):
+        observed = np.array([(votes[:, column] == rating).mean() for rating in scale])
+        np.testing.assert_allclose(observed, probabilities, atol=0.008)
+    np.testing.assert_allclose(
+        ma.maximum_unimodal_vote_variance([0.75, 1.25], s_L=0, s_H=2, step=0.5),
+        [0.5625, 0.5625],
+    )
+    assert np.isclose(ma.maximum_unimodal_vote_variance(0.75, 0, 2, 0.5), 0.5625)
+
+
+def test_mixed_behavior_fractional_scale_preserves_target_moments():
+    quality = np.array([0.75, 0.75])
+    target_variance = np.array([0.15, 0.4])
+    kwargs = dict(
+        quality=quality, vars=target_variance, n_v=60_000,
+        s_L=0, s_H=2, step=0.5, seed=29,
+    )
+    votes = ma.mixed_behavior_votes(**kwargs)
+
+    assert np.issubdtype(votes.dtype, np.floating)
+    assert np.isin(votes, np.linspace(0, 2, 5)).all()
+    np.testing.assert_allclose(votes.mean(axis=0), quality, atol=0.015)
+    np.testing.assert_allclose(votes.var(axis=0), target_variance, atol=0.015)
+    np.testing.assert_array_equal(votes, ma.mixed_behavior_votes(**kwargs))
+
+
+def test_two_category_mixed_behavior_and_endpoints():
+    quality = np.array([0.5, 1.0, 1.5])
+    votes = ma.mixed_behavior_votes(
+        quality=quality, vars=[0, 0.25, 0], n_v=30_000,
+        s_L=0.5, s_H=1.5, step=1, seed=11,
+    )
+    assert np.isin(votes, [0.5, 1.5]).all()
+    np.testing.assert_allclose(votes.mean(axis=0), quality, atol=0.01)
+    np.testing.assert_allclose(votes.var(axis=0), [0, 0.25, 0], atol=0.01)
+
+
+def test_decimal_scale_uses_only_exact_scale_values():
+    scale = np.linspace(0.1, 0.5, 5)
+    kwargs = dict(s_L=0.1, s_H=0.5, step=0.1)
+    standalone = ma.maximum_variance_unimodal([0.25], 10_000, seed=13, **kwargs)
+    mixed = ma.mixed_behavior_votes(
+        [0.25, 0.25], [0.003, 0.012], 10_000, seed=13, **kwargs
+    )
+    assert np.isin(standalone, scale).all()
+    assert np.isin(mixed, scale).all()
+
+
+@pytest.mark.parametrize(
+    ("s_L", "s_H", "step"),
+    [(1, 1, 1), (2, 1, 1), (0, 1, 0), (0, 1, -1), (0, 1, 0.3),
+     (0, np.inf, 1), (0, 1, np.nan)],
+)
+def test_mvu_simulation_rejects_invalid_scales(s_L, s_H, step):
+    scale = dict(s_L=s_L, s_H=s_H, step=step)
+    with pytest.raises(ValueError):
+        ma.maximum_variance_unimodal([1], 1, **scale)
+    with pytest.raises(ValueError):
+        ma.mixed_behavior_votes([1], [0], 1, **scale)
+    with pytest.raises(ValueError):
+        ma.maximum_unimodal_vote_variance(1, **scale)
